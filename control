@@ -1,0 +1,9 @@
+Package: com.bbdumper.blockblast
+Name: BBDumper
+Depends: mobilesubstrate
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Block Blast JS Decryption Dumper - Dumps decrypted Cocos2d-x JavaScript game logic
+Maintainer: BBRaper
+Author: BBRaper
+Section: Tweaks
