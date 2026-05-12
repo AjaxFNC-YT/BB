@@ -83,4 +83,7 @@ jobs:
           name: BBDumper
           path: |
             BBDumper.dylib
+            BBDumper.plist
+            patch_plist.py
+            patch_plist.ps1
           retention-days: 30
