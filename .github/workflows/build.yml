@@ -81,9 +81,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: BBDumper
-          path: |
-            BBDumper.dylib
-            BBDumper.plist
-            patch_plist.py
-            patch_plist.ps1
+          path: BBDumper.dylib
           retention-days: 30
