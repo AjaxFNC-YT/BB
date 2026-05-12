@@ -27,6 +27,14 @@ static NSString *kLogFile = nil;
 static BOOL gDumpEnabled = YES;
 static int gDumpCount = 0;
 static int gTotalDumped = 0;
+static dispatch_source_t gStatusTimer = NULL;
+
+static const size_t kMaxScriptDumpSize = 64 * 1024 * 1024;
+
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+} BBDumperRange;
 
 // ============================================================================
 // Utility Functions
@@ -35,17 +43,26 @@ static int gTotalDumped = 0;
 static void initPaths() {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docs = [paths firstObject];
+    if (!docs.length) {
+        docs = NSTemporaryDirectory();
+    }
     kDumpDir = [docs stringByAppendingPathComponent:@"BBDump"];
     kLogFile = [kDumpDir stringByAppendingPathComponent:@"dump.log"];
 }
 
 static void ensureDumpDirectory() {
+    if (!kDumpDir.length) return;
+
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:kDumpDir]) {
+        NSError *error = nil;
         [fm createDirectoryAtPath:kDumpDir
-     withIntermediateDirectories:YES
-                      attributes:nil
-                           error:nil];
+       withIntermediateDirectories:YES
+                        attributes:nil
+                             error:&error];
+        if (error) {
+            NSLog(@"[BBDumper] Failed to create dump directory %@: %@", kDumpDir, error);
+        }
     }
 }
 
@@ -74,8 +91,14 @@ static NSString *sanitizeFilename(const char *input) {
     if (!input || strlen(input) == 0) {
         return [NSString stringWithFormat:@"eval_%d.js", gDumpCount++];
     }
-    NSString *name = [[NSString stringWithUTF8String:input] lastPathComponent];
+    NSString *raw = [NSString stringWithUTF8String:input];
+    if (!raw.length) {
+        raw = [NSString stringWithFormat:@"eval_%d", gDumpCount++];
+    }
+
+    NSString *name = [raw lastPathComponent];
     name = [name stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    name = [name stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
     name = [name stringByReplacingOccurrencesOfString:@":" withString:@"_"];
     if (![name hasSuffix:@".js"]) {
         name = [name stringByAppendingString:@".js"];
@@ -85,6 +108,11 @@ static NSString *sanitizeFilename(const char *input) {
 
 static void dumpScript(const char *script, size_t length, const char *filename) {
     if (!gDumpEnabled || !script || length == 0) return;
+    if (length > kMaxScriptDumpSize) {
+        logMessage(@"[SKIP] Refusing oversized script dump (%zu bytes)", length);
+        return;
+    }
+
     ensureDumpDirectory();
 
     NSString *fname = sanitizeFilename(filename);
@@ -95,7 +123,13 @@ static void dumpScript(const char *script, size_t length, const char *filename) 
     }
 
     NSData *data = [NSData dataWithBytes:script length:length];
-    [data writeToFile:path atomically:YES];
+    NSError *error = nil;
+    BOOL wrote = [data writeToFile:path options:NSDataWritingAtomic error:&error];
+    if (!wrote) {
+        logMessage(@"[ERROR] Failed writing %@: %@", fname, error);
+        return;
+    }
+
     gTotalDumped++;
     logMessage(@"[DUMP #%d] %zu bytes -> %@", gTotalDumped, length, fname);
 }
@@ -166,9 +200,10 @@ static evalString_fn orig_evalString = NULL;
 static runScript_fn orig_runScript = NULL;
 
 static bool hooked_evalString(void *self, const char *script, long long length, void *ret, const char *fileName) {
-    if (script && length > 20) {
+    if (script && length > 20 && length <= (long long)kMaxScriptDumpSize) {
         dumpScript(script, (size_t)length, fileName);
     }
+    if (!orig_evalString) return false;
     return orig_evalString(self, script, length, ret, fileName);
 }
 
@@ -176,6 +211,7 @@ static bool hooked_runScript(void *self, const void *path, void *ret, const char
     if (fileName) {
         logMessage(@"[RUN] %s", fileName);
     }
+    if (!orig_runScript) return false;
     return orig_runScript(self, path, ret, fileName);
 }
 
@@ -185,14 +221,42 @@ static bool hooked_runScript(void *self, const void *path, void *ret, const char
 
 #if defined(__arm64__) || defined(__aarch64__)
 
-static kern_return_t makeWritable(void *addr, size_t size) {
+static bool arm64InstructionNeedsRelocation(uint32_t insn) {
+    // Copied trampoline instructions must not be PC-relative.
+    if ((insn & 0x9F000000) == 0x90000000) return true; // ADRP
+    if ((insn & 0x9F000000) == 0x10000000) return true; // ADR
+    if ((insn & 0x3B000000) == 0x18000000) return true; // LDR literal
+    if ((insn & 0x7C000000) == 0x14000000) return true; // B / BL
+    if ((insn & 0xFF000010) == 0x54000000) return true; // B.cond
+    if ((insn & 0x7F000000) == 0x34000000) return true; // CBZ / CBNZ
+    if ((insn & 0x7F000000) == 0x36000000) return true; // TBZ / TBNZ
+    return false;
+}
+
+static bool firstInstructionsAreSafeToTrampoline(uint32_t *targetInst) {
+    for (int i = 0; i < 4; i++) {
+        if (arm64InstructionNeedsRelocation(targetInst[i])) {
+            logMessage(@"[SKIP] Target %p has PC-relative instruction 0x%08x at +%d",
+                       targetInst, targetInst[i], i * 4);
+            return false;
+        }
+    }
+    return true;
+}
+
+static kern_return_t protectCode(void *addr, size_t size, vm_prot_t prot) {
     vm_address_t page = (vm_address_t)addr & ~(vm_page_size - 1);
-    return vm_protect(mach_task_self(), page, vm_page_size * 2, false,
-                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    vm_address_t end = ((vm_address_t)addr + size + vm_page_size - 1) & ~(vm_page_size - 1);
+    return vm_protect(mach_task_self(), page, end - page, false, prot);
 }
 
 static bool hookFunction(void *target, void *replacement, void **original) {
+    if (!target || !replacement || !original) return false;
+
     uint32_t *targetInst = (uint32_t *)target;
+    if (!firstInstructionsAreSafeToTrampoline(targetInst)) {
+        return false;
+    }
 
     // Allocate trampoline page
     void *trampoline = mmap(NULL, vm_page_size,
@@ -218,16 +282,23 @@ static bool hookFunction(void *target, void *replacement, void **original) {
     *(uintptr_t *)&tramp[6] = continueAddr;
 
     // Make trampoline executable
-    vm_protect(mach_task_self(), (vm_address_t)trampoline, vm_page_size,
-               false, VM_PROT_READ | VM_PROT_EXECUTE);
+    kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)trampoline, vm_page_size,
+                                  false, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        logMessage(@"[ERROR] vm_protect trampoline RX failed: %d", kr);
+        munmap(trampoline, vm_page_size);
+        return false;
+    }
     sys_icache_invalidate(trampoline, vm_page_size);
 
     *original = trampoline;
 
     // Patch original to jump to our hook
-    kern_return_t kr = makeWritable(target, 16);
+    kr = protectCode(target, 16, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         logMessage(@"[ERROR] vm_protect failed: %d", kr);
+        munmap(trampoline, vm_page_size);
+        *original = NULL;
         return false;
     }
 
@@ -236,6 +307,11 @@ static bool hookFunction(void *target, void *replacement, void **original) {
     *(uintptr_t *)&targetInst[2] = (uintptr_t)replacement;
 
     sys_icache_invalidate(target, 16);
+    kr = protectCode(target, 16, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        logMessage(@"[WARN] vm_protect restore RX failed: %d", kr);
+    }
+
     logMessage(@"[HOOK] Patched %p -> %p (trampoline: %p)", target, replacement, trampoline);
     return true;
 }
@@ -249,24 +325,37 @@ static bool hookFunction(void *target, void *replacement, void **original) {
 // then walking backwards to find the function prologue
 // ============================================================================
 
-static uintptr_t getMainImageBase() {
+static BOOL imageNameLooksLikeMainApp(const char *imageName) {
+    if (!imageName) return NO;
+
+    NSString *path = [NSString stringWithUTF8String:imageName];
+    NSString *exe = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleExecutable"];
+    if (exe.length && [[path lastPathComponent] isEqualToString:exe]) {
+        return YES;
+    }
+
+    return strstr(imageName, "fangkuaipintu") != NULL;
+}
+
+static uint32_t getMainAppImageIndex() {
     for (uint32_t i = 0; i < _dyld_image_count(); i++) {
         const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "fangkuaipintu")) {
-            return (uintptr_t)_dyld_get_image_header(i);
+        if (imageNameLooksLikeMainApp(name)) {
+            return i;
         }
     }
+
     return 0;
 }
 
+static uintptr_t getMainImageBase() {
+    uint32_t index = getMainAppImageIndex();
+    return (uintptr_t)_dyld_get_image_header(index);
+}
+
 static intptr_t getMainImageSlide() {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, "fangkuaipintu")) {
-            return _dyld_get_image_vmaddr_slide(i);
-        }
-    }
-    return 0;
+    uint32_t index = getMainAppImageIndex();
+    return _dyld_get_image_vmaddr_slide(index);
 }
 
 // Search for a C string in the binary's __TEXT,__cstring section
@@ -316,6 +405,38 @@ static uintptr_t findStringInBinary(const char *searchStr) {
     return 0;
 }
 
+static BBDumperRange getTextRange() {
+    BBDumperRange range = {0, 0};
+    uintptr_t base = getMainImageBase();
+    intptr_t slide = getMainImageSlide();
+    if (!base) return range;
+
+    const struct mach_header_64 *header = (const struct mach_header_64 *)base;
+    uintptr_t cur = base + sizeof(struct mach_header_64);
+
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cur;
+
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)cur;
+            if (strcmp(seg->segname, "__TEXT") == 0) {
+                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64));
+                for (uint32_t j = 0; j < seg->nsects; j++) {
+                    if (strcmp(sect[j].sectname, "__text") == 0) {
+                        range.start = sect[j].addr + slide;
+                        range.end = range.start + sect[j].size;
+                        return range;
+                    }
+                }
+            }
+        }
+
+        cur += lc->cmdsize;
+    }
+
+    return range;
+}
+
 // Find an ADRP+ADD instruction pair in __text that references a given address
 static uintptr_t findXrefToString(uintptr_t stringAddr) {
     uintptr_t base = getMainImageBase();
@@ -357,8 +478,14 @@ static uintptr_t findXrefToString(uintptr_t stringAddr) {
                             uintptr_t pc = textAddr + k * 4;
                             uintptr_t pageBase = (pc & ~0xFFF) + (imm << 12);
 
-                            // Check if next instruction is ADD imm
+                            uint32_t adrpReg = insn0 & 0x1F;
+
+                            // Check if next instruction is ADD imm using the same register
                             if ((insn1 & 0xFFC00000) == 0x91000000) {
+                                uint32_t addDst = insn1 & 0x1F;
+                                uint32_t addSrc = (insn1 >> 5) & 0x1F;
+                                if (addDst != adrpReg || addSrc != adrpReg) continue;
+
                                 uint32_t addImm = (insn1 >> 10) & 0xFFF;
                                 uint32_t shift = (insn1 >> 22) & 0x3;
                                 if (shift == 1) addImm <<= 12;
@@ -385,10 +512,18 @@ static uintptr_t findXrefToString(uintptr_t stringAddr) {
 static uintptr_t findFunctionStart(uintptr_t codeRef) {
     if (!codeRef) return 0;
 
+    BBDumperRange textRange = getTextRange();
+    if (!textRange.start || codeRef < textRange.start || codeRef >= textRange.end) {
+        logMessage(@"[SCAN] Refusing prologue scan outside __text: %p", (void *)codeRef);
+        return 0;
+    }
+
     uint32_t *insns = (uint32_t *)codeRef;
+    uint32_t maxBack = (uint32_t)((codeRef - textRange.start) / sizeof(uint32_t));
+    if (maxBack > 2000) maxBack = 2000;
 
     // Walk backwards up to 2000 instructions looking for function prologue
-    for (int i = 0; i < 2000; i++) {
+    for (uint32_t i = 0; i <= maxBack; i++) {
         uint32_t insn = insns[-i];
 
         // STP X29, X30, [SP, #imm]! (common function prologue)
@@ -439,7 +574,7 @@ static void installHooks() {
     void *mainHandle = dlopen(NULL, RTLD_NOW);
     if (!mainHandle) {
         logMessage(@"[ERROR] dlopen failed: %s", dlerror());
-        showToast(@"❌ BBDumper: dlopen failed");
+        showToast(@"BBDumper: dlopen failed");
         return;
     }
 
@@ -541,16 +676,17 @@ static void installHooks() {
     if (cfnRead) logMessage(@"[INFO] cfn_read found at %p", cfnRead);
     if (cfnPath) logMessage(@"[INFO] cfn_file_path found at %p", cfnPath);
 
-    dlclose(mainHandle);
+    // Do not dlclose the handle returned by dlopen(NULL). On some injected
+    // launch paths it can destabilize symbol lookup for the main executable.
 
     // Show visual result
     NSString *status;
     if (evalHooked) {
-        status = [NSString stringWithFormat:@"✅ BBDumper ACTIVE\nevalString hooked! Dumping JS to:\n%@", kDumpDir];
+        status = [NSString stringWithFormat:@"BBDumper ACTIVE\nevalString hooked\nDumping JS to:\n%@", kDumpDir];
     } else if (runHooked) {
-        status = [NSString stringWithFormat:@"⚠️ BBDumper: runScript hooked only\nDump dir: %@", kDumpDir];
+        status = [NSString stringWithFormat:@"BBDumper: runScript hooked only\nDump dir: %@", kDumpDir];
     } else {
-        status = @"❌ BBDumper: No hooks installed\nCheck dump.log for details";
+        status = @"BBDumper: No hooks installed\nCheck dump.log for details";
     }
     showToast(status);
     logMessage(@"[INIT] === Hook installation complete ===");
@@ -564,13 +700,15 @@ static void installHooks() {
 // ============================================================================
 
 static void startStatusTimer() {
+    if (gStatusTimer) return;
+
     // Every 30 seconds, log how many scripts have been dumped
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, NSEC_PER_SEC);
-    dispatch_source_set_event_handler(timer, ^{
+    gStatusTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gStatusTimer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(gStatusTimer, ^{
         logMessage(@"[STATUS] %d scripts dumped so far", gTotalDumped);
     });
-    dispatch_resume(timer);
+    dispatch_resume(gStatusTimer);
 }
 
 // ============================================================================
@@ -589,10 +727,10 @@ static void bbdumper_init() {
         logMessage(@"  Dump dir: %@", kDumpDir);
         logMessage(@"============================================");
 
-        // Delay to ensure all frameworks loaded
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            installHooks();
+        // Install inside the constructor so launch-time JS is captured.
+        installHooks();
+
+        dispatch_async(dispatch_get_main_queue(), ^{
             startStatusTimer();
         });
     }
