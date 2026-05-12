@@ -28,6 +28,7 @@ static BOOL gDumpEnabled = YES;
 static int gDumpCount = 0;
 static int gTotalDumped = 0;
 static dispatch_source_t gStatusTimer = NULL;
+static BOOL gInstallStarted = NO;
 
 static const size_t kMaxScriptDumpSize = 64 * 1024 * 1024;
 
@@ -543,17 +544,17 @@ static uintptr_t findFunctionStart(uintptr_t codeRef) {
             }
         }
 
-        // Also check for SUB SP, SP, #imm (another common prologue)
-        // But only if immediately followed by STP
-        if ((insn & 0xFF0003FF) == 0xD10003FF) { // SUB SP, SP, #imm
-            uintptr_t funcAddr = (uintptr_t)&insns[-i];
-            logMessage(@"[SCAN] Function prologue (SUB SP) found at %p (-%d insns from xref)",
-                       (void *)funcAddr, i);
-            return funcAddr;
-        }
-
         // Check for PACIBSP (pointer auth - common on newer iOS)
-        if (insn == 0xD503237F) {
+        if (insn == 0xD503237F && i + 1 <= maxBack) {
+            uint32_t next = insns[-((int)i) + 1];
+            BOOL nextIsFrameSave = ((next & 0xFFE00000) == 0xA9800000 ||
+                                    (next & 0xFFE00000) == 0xA9A00000 ||
+                                    (next & 0xFFE00000) == 0xA9B00000 ||
+                                    (next & 0xFFE00000) == 0xA9BE0000);
+            uint32_t rt = next & 0x1F;
+            uint32_t rt2 = (next >> 10) & 0x1F;
+            if (!nextIsFrameSave || rt != 29 || rt2 != 30) continue;
+
             uintptr_t funcAddr = (uintptr_t)&insns[-i];
             logMessage(@"[SCAN] Function prologue (PACIBSP) found at %p (-%d insns from xref)",
                        (void *)funcAddr, i);
@@ -568,6 +569,9 @@ static uintptr_t findFunctionStart(uintptr_t codeRef) {
 // ============================================================================
 
 static void installHooks() {
+    if (gInstallStarted) return;
+    gInstallStarted = YES;
+
     logMessage(@"[INIT] === Starting hook installation ===");
 
     // Step 1: Try symbol lookup first (fast path)
@@ -711,6 +715,17 @@ static void startStatusTimer() {
     dispatch_resume(gStatusTimer);
 }
 
+static void scheduleHookInstall() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        startStatusTimer();
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            installHooks();
+        });
+    });
+}
+
 // ============================================================================
 // Constructor
 // ============================================================================
@@ -727,11 +742,20 @@ static void bbdumper_init() {
         logMessage(@"  Dump dir: %@", kDumpDir);
         logMessage(@"============================================");
 
-        // Install inside the constructor so launch-time JS is captured.
-        installHooks();
+        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+        [center addObserverForName:UIApplicationDidFinishLaunchingNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification *note) {
+            logMessage(@"[INIT] UIApplication finished launching; scheduling hooks");
+            scheduleHookInstall();
+        }];
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            startStatusTimer();
+            if ([UIApplication sharedApplication].applicationState != UIApplicationStateInactive) {
+                logMessage(@"[INIT] App already active enough; scheduling hooks");
+                scheduleHookInstall();
+            }
         });
     }
 }
